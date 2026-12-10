@@ -2,6 +2,12 @@
   <img src="https://github.com/user-attachments/assets/b5d0e863-48be-497b-b0e9-4bd8d8ce9bf0" alt="Folia" width="100%" />
 </p>
 
+> **本仓库是 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major) 的非官方修改版（非官方构建），不是上游官方发布。**
+>
+> 基于上游 `v0.7.21`，**仅修改 `electron/main.cjs` 一个文件**（+451 / −44 行），
+> 改动清单见 [CHANGES-FORK.md](CHANGES-FORK.md)，修改日期 2026-10-30。
+> 原作者为 chthollyphile，本仓库同样遵循 [AGPL-3.0](LICENSE)。
+
 <div align="center">
 <a href="https://trendshift.io/repositories/71740?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-71740" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/71740" alt="chthollyphile%2Ffolia-major | Trendshift" width="250" height="55"/></a>
 

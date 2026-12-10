@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, screen, dialog, shell, nativeImage, webContents: electronWebContents, Menu, Tray, nativeTheme, powerSaveBlocker, safeStorage, protocol, crashReporter, net: electronNet } = require('electron');
+const { app, BrowserWindow, ipcMain, session, screen, dialog, shell, nativeImage, webContents: electronWebContents, Menu, Tray, globalShortcut, nativeTheme, powerSaveBlocker, safeStorage, protocol, crashReporter, net: electronNet } = require('electron');
 // 必须先于其它模块加载：TEMP / TMP 里没展开的 %USERPROFILE% 会让 os.tmpdir() 变成相对路径（#690）。
 for (const repair of require('./tempDirEnvironment.cjs').repairTempDirEnvironment()) {
   console.warn(`[TempDir] expanded ${repair.key}: ${repair.from} -> ${repair.to}`);
@@ -186,6 +186,16 @@ if (process.platform === 'linux') {
     app.commandLine.appendSwitch('enable-features', 'WaylandWindowDecorations');
   }
 }
+
+// ===== [Folia 内存优化] 后台占用压缩（保守版）=====
+// 只合并音频服务并关闭崩溃收集器；不再关闭硬件加速、不再压低瓦片预算、不再限制 JS 堆。
+// 实测：关闭硬件加速或把 force-gpu-mem-available-mb 压到 8MB 会让 Chromium 丢弃整层画面，
+// 窗口只剩碎片、无法操作，因此这两类改动已全部撤销。
+if (process.platform === 'win32') {
+  // 音频服务并入主进程，省掉常驻的 audio utility 进程（约 100MB），不影响画面与播放。
+  app.commandLine.appendSwitch('disable-features', 'AudioServiceOutOfProcess');
+}
+// ===== [Folia 内存优化] 结束 =====
 
 // Chromium starts the video capture service to enumerate video inputs whenever the renderer calls
 // enumerateDevices() -- which the playback settings panel must do to list audio outputs -- and does
@@ -2081,8 +2091,10 @@ if (crashLog.dir) {
     console.warn('[Crash] Could not place crash dumps beside logs', error);
   }
 }
+// [Folia 顶部停靠优化] 不再启动原生崩溃收集器：省去常驻的 crashpad-handler 进程（约 40MB）。
+// 文本日志仍然照常写入 logs/，只是不再生成 .dmp 转储文件。
 try {
-  crashReporter.start({ uploadToServer: false });
+  // crashReporter.start({ uploadToServer: false });
 } catch (error) {
   console.warn('[Crash] Native crash dumps are unavailable', error);
 }
@@ -2449,7 +2461,9 @@ function broadcastObsBrowserSourceStatus() {
 }
 
 mainWindowSkipTaskbarEnabled = readStoredBoolean(HIDE_TASKBAR_ICON_SETTING_KEY, false);
-remoteControlAlwaysOnTop = readStoredBoolean(REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY, true);
+// [Folia 顶部停靠优化] 读取后仍强制关闭，避免旧配置继续置顶。
+remoteControlAlwaysOnTop = false;
+void readStoredBoolean(REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY, false);
 remoteControlSkipTaskbarEnabled = readStoredBoolean(REMOTE_CONTROL_SKIP_TASKBAR_SETTING_KEY, false);
 {
   const remoteWindowSettings = readRemoteControlWindowSettings(readStoredBoolean);
@@ -2457,7 +2471,9 @@ remoteControlSkipTaskbarEnabled = readStoredBoolean(REMOTE_CONTROL_SKIP_TASKBAR_
   remoteControlClickThroughEnabled = remoteWindowSettings.clickThrough;
   remoteControlExpandCoverEnabled = remoteWindowSettings.expandCover;
 }
-mainWindowAlwaysOnTop = readStoredBoolean(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, false);
+// [Folia 顶部停靠优化] 读取后仍强制关闭，保证窗口位于其它普通窗口之下。
+mainWindowAlwaysOnTop = false;
+void readStoredBoolean(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, false);
 
 const stageApi = createStageApi({
   app,
@@ -2589,7 +2605,17 @@ function clearWindowStateSaveTimer() {
   }
 }
 
+// [Folia 后台内存优化] 隐藏到托盘期间窗口会被临时缩到 64x64，这段尺寸绝不能写进配置，
+// 否则下次启动窗口会变成一个小方块（实测踩过一次）。下面两个变量由 hideMainWindow/
+// focusMainWindow 维护，saveWindowState 在抑制期间直接跳过。
+let mainWindowHiddenBounds = null;
+let suppressWindowStateSave = false;
+
 function saveWindowState(win, options = {}) {
+  if (suppressWindowStateSave) {
+    return;
+  }
+
   // A wallpaper window's geometry is dictated by the display; persisting it would clobber the
   // bounds a normal window restores to after leaving wallpaper mode (same reason as the X11
   // guards — the Windows wallpaper path just has no separate window set to check against).
@@ -2773,10 +2799,140 @@ function getCoverCachePaths(cacheKey) {
   };
 }
 
+// ===== [Folia 后台内存优化] 隐藏到托盘时缩小窗口以释放 GPU 合成表面 =====
+// 实测（Electron 43.7.5 / Windows 11，窗口 1708x1068）：隐藏到托盘后把窗口缩到 64x64，
+// Chromium 会重建较小的合成表面，GPU 进程私有内存约 520MB → 300MB，整机 756MB → 603MB。
+// 整个 64x64 阶段窗口透明度为 0、鼠标穿透，用户看不到也点不到；20 秒后再真正 hide()。
+// 唤回前先恢复原尺寸，用户看不到 64x64 的小窗口。
+let mainWindowHiddenWasMaximized = false;
+// 缩窗后需要让 Chromium 真正合成一次小尺寸表面，定时器负责随后 hide()。
+let mainWindowCompositorKickTimer = null;
+
+function shrinkMainWindowForTray() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindowHiddenBounds) {
+    return;
+  }
+
+  const wasMaximized = mainWindow.isMaximized();
+  // 最大化时 getBounds 是铺满屏幕的尺寸，getNormalBounds 才是还原后的尺寸。
+  const bounds = wasMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  // 窗口本来就很小（例如布局把窗口变成 350x102）时不再缩，避免恢复时尺寸错乱。
+  if (bounds.width <= 200 || bounds.height <= 200) {
+    return;
+  }
+
+  mainWindowHiddenBounds = bounds;
+  mainWindowHiddenWasMaximized = wasMaximized;
+  suppressWindowStateSave = true;
+  try {
+    // 最大化窗口必须先取消最大化，setBounds 才会真正生效。
+    if (wasMaximized) {
+      mainWindow.unmaximize();
+    }
+    // 创建窗口时设了 minWidth: 350 / minHeight: 100，不临时放开就只能缩到 350x102，
+    // 释放不了多少合成表面；恢复时再改回 350x100（见 restoreMainWindowBoundsAfterHide）。
+    mainWindow.setMinimumSize(64, 64);
+    mainWindow.setBounds({ x: bounds.x, y: bounds.y, width: 64, height: 64 }, false);
+    // 关键：Chromium 只在窗口可见时才重建合成表面。这里先把整窗透明度设为 0，
+    // 用户看到的是窗口瞬间消失（与“隐藏到托盘”的预期一致），然后短暂显示 64x64，
+    // 让 GPU 重建小表面，稍后再真正 hide()。
+    // 透明窗口仍有 64x64 的点击区域，设成鼠标穿透，避免这 20 秒挡住用户点击。
+    mainWindow.setIgnoreMouseEvents(true);
+    mainWindow.setOpacity(0);
+    mainWindow.showInactive();
+    clearTimeout(mainWindowCompositorKickTimer);
+    mainWindowCompositorKickTimer = setTimeout(() => {
+      mainWindowCompositorKickTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return;
+      }
+      if (mainWindowHiddenBounds) {
+        mainWindow.hide();
+      }
+      try {
+        mainWindow.setOpacity(1);
+      } catch (error) {
+        // 个别显卡驱动不支持 setOpacity：忽略即可，下次显示时窗口仍是不透明的。
+      }
+      try {
+        mainWindow.setIgnoreMouseEvents(false);
+      } catch (error) {
+        // 窗口已销毁时忽略。
+      }
+    }, 20000);
+  } catch (error) {
+    clearTimeout(mainWindowCompositorKickTimer);
+    mainWindowCompositorKickTimer = null;
+    mainWindowHiddenBounds = null;
+    mainWindowHiddenWasMaximized = false;
+    suppressWindowStateSave = false;
+    try {
+      mainWindow.setOpacity(1);
+      mainWindow.setIgnoreMouseEvents(false);
+    } catch (restoreError) {
+      // 窗口可能已经销毁，忽略。
+    }
+    console.warn('[Folia 内存优化] 隐藏时缩小窗口失败：', error && error.message);
+  }
+}
+
+function restoreMainWindowBoundsAfterHide() {
+  // 用户可能在上面的 20 秒内就点托盘唤回了：先取消“随后 hide”的定时器，
+  // 否则窗口刚显示又被隐藏。
+  if (mainWindowCompositorKickTimer) {
+    clearTimeout(mainWindowCompositorKickTimer);
+    mainWindowCompositorKickTimer = null;
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  if (!mainWindowHiddenBounds) {
+    // 即使没有记录尺寸，也要保证窗口不是透明的、能正常点击。
+    try {
+      mainWindow.setOpacity(1);
+    } catch (error) {
+      // 个别驱动不支持 setOpacity，忽略。
+    }
+    try {
+      mainWindow.setIgnoreMouseEvents(false);
+    } catch (error) {
+      // 忽略。
+    }
+    return;
+  }
+
+  const bounds = mainWindowHiddenBounds;
+  const wasMaximized = mainWindowHiddenWasMaximized;
+  mainWindowHiddenBounds = null;
+  mainWindowHiddenWasMaximized = false;
+  try {
+    // 先恢复创建时的最小尺寸限制，再放回原尺寸，顺序反了会被 64x64 的下限影响。
+    mainWindow.setMinimumSize(350, 100);
+    mainWindow.setBounds(bounds, false);
+    if (wasMaximized) {
+      mainWindow.maximize();
+    }
+    mainWindow.setOpacity(1);
+    mainWindow.setIgnoreMouseEvents(false);
+  } catch (error) {
+    console.warn('[Folia 内存优化] 恢复窗口尺寸失败：', error && error.message);
+  }
+  // resize 事件在下一轮事件循环才到达；等它处理完再恢复状态持久化，避免把旧尺寸写回配置。
+  setTimeout(() => {
+    suppressWindowStateSave = false;
+  }, 400);
+}
+// ===== [Folia 后台内存优化] 结束 =====
+
 function focusMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
+
+  // [Folia 后台内存优化] 先恢复尺寸再显示，避免用户看到 64x64 的小窗口闪一下。
+  restoreMainWindowBoundsAfterHide();
 
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
@@ -2800,13 +2956,21 @@ function hideMainWindow() {
     mainWindow.restore();
   }
 
-  mainWindow.hide();
+  // [Folia 后台内存优化] 隐藏前把窗口缩到 64x64，让 Chromium 释放大尺寸合成表面。
+  shrinkMainWindowForTray();
+  // 进入缩窗流程时由 shrinkMainWindowForTray 里的定时器负责 hide（先短暂合成小表面）；
+  // 否则（窗口本来就很小或缩窗失败）立即隐藏。
+  if (!mainWindowHiddenBounds) {
+    mainWindow.hide();
+  }
   refreshTrayMenu();
   return true;
 }
 
 function toggleMainWindowVisibility() {
-  if (isMainWindowVisible()) {
+  // [Folia 后台内存优化] 缩窗流程中的 1.2 秒里窗口是“可见但透明”的，
+  // 这时点托盘应视为唤回，而不是再隐藏一次。
+  if (!mainWindowHiddenBounds && isMainWindowVisible()) {
     return hideMainWindow();
   }
 
@@ -2837,11 +3001,9 @@ function applyRemoteControlAlwaysOnTop(win) {
     return false;
   }
 
-  win.setAlwaysOnTop(remoteControlAlwaysOnTop, 'screen-saver');
-  if (remoteControlAlwaysOnTop && typeof win.moveTop === 'function') {
-    win.moveTop();
-  }
-  return remoteControlAlwaysOnTop;
+  // [Folia 顶部停靠优化] 强制取消遥控窗口置顶：它只做普通窗口，不再压在任何软件之上。
+  win.setAlwaysOnTop(false);
+  return false;
 }
 
 function applyRemoteControlSkipTaskbar(win) {
@@ -2892,32 +3054,268 @@ function applyMainWindowAlwaysOnTop() {
     return false;
   }
 
-  mainWindow.setAlwaysOnTop(mainWindowAlwaysOnTop, 'screen-saver');
-  // Electron's setAlwaysOnTop poisons this window's later simple-full-screen presentation
-  // (measured on-device: content presented 33pt below the window top, empty menu-bar strip
-  // above the wallpaper — sticky for the life of the window). Mark it so the mac wallpaper
-  // entry rebuilds the window instead of sinking a poisoned one.
-  mainWindow.__macAlwaysOnTopElectronTouched = true;
-  if (mainWindowAlwaysOnTop && typeof mainWindow.moveTop === 'function') {
-    mainWindow.moveTop();
-  }
-  return mainWindowAlwaysOnTop;
+  // [Folia 顶部停靠优化] 强制取消主窗口置顶：Folia 只渲染在壁纸之上、所有普通窗口之下。
+  mainWindow.setAlwaysOnTop(false);
+  return false;
 }
 
-function setMainWindowAlwaysOnTop(enabled) {
-  // Always-on-top would fight the wallpaper's desktop-layer z-order, so wallpaper mode refuses it.
-  if (Boolean(enabled) && isWallpaperModeEnabled()) {
-    return mainWindowAlwaysOnTop;
+// ===== [Folia 顶部停靠优化] 顶部停靠 + 自动隐藏 + 全局快捷键 =====
+const TOP_DOCK_CSS = `
+  /* 控制条的祖先容器带 translate:-50%（Tailwind 独立变换属性），会成为 position:fixed 的包含块，
+     导致 top:10px 相对它而不是相对视口定位。这里去掉它，控制条才能真正贴到屏幕顶端。 */
+  div.absolute:has([data-ponder="player-bar"]) {
+    translate: none !important;
+    transform: none !important;
   }
+  [data-ponder="player-bar"] {
+    position: fixed !important;
+    top: 10px !important;
+    left: 50% !important;
+    bottom: auto !important;
+    width: min(28rem, calc(100vw - 160px)) !important;
+    max-width: calc(100vw - 160px) !important;
+    z-index: 100 !important;
+    transform: translateX(-50%) !important;
+    transition: opacity 220ms ease, transform 220ms ease !important;
+  }
+  html[data-folia-top-dock="0"] [data-ponder="player-bar"] {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transform: translate(-50%, -18px) !important;
+  }
+  html[data-folia-top-dock="1"] [data-ponder="player-bar"] {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    transform: translate(-50%, 0) !important;
+  }
+  .lattice-tools {
+    bottom: auto !important;
+    top: 64px !important;
+    transition: opacity 220ms ease, transform 220ms ease !important;
+  }
+  html[data-folia-top-dock="0"] .lattice-tools {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transform: translateX(24px) !important;
+  }
+  html[data-folia-top-dock="1"] .lattice-tools {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    transform: none !important;
+  }
+  /* [Folia 悬浮球面板修复] 原设计里 .lattice-tools-stack 用 bottom:64px 相对悬浮球“向上”展开，
+     悬浮球搬到屏幕顶部后，面板就整个跑到屏幕上方看不见了。
+     这里只把面板栈改成从悬浮球下方向下展开，并限制最大高度；悬浮球本体（button 的
+     absolute right-0 top-0）和顶部控制条都不受影响。
+     数值：悬浮球在 top:64px、高 48px，所以面板从 64+48+8=120px 处开始，底部留 24px。 */
+  .lattice-tools .lattice-tools-stack,
+  .lattice-tools.has-above .lattice-tools-stack {
+    top: 56px !important;
+    bottom: auto !important;
+    flex-direction: column !important;
+    max-height: calc(100vh - 144px) !important;
+  }
+`;
 
-  mainWindowAlwaysOnTop = Boolean(enabled);
-  store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, mainWindowAlwaysOnTop);
+const TOP_DOCK_HOT_ZONE_PX = 150;
+const TOP_DOCK_POLL_MS = 120;
+let topDockPollTimer = null;
+let topDockHoverActive = false;
+let topDockHideTimer = null;
+let globalShortcutSyncTimer = null;
+let globalShortcutLetter = null;
+
+function setTopDockVisible(win, visible) {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+    return;
+  }
+  win.webContents.executeJavaScript(
+    `document.documentElement.dataset.foliaTopDock = '${visible ? '1' : '0'}';`,
+    true,
+  ).catch(() => {});
+}
+
+function isCursorOverTopDockZone() {
+  try {
+    const point = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(point);
+    const bounds = display.bounds;
+    return point.x >= bounds.x
+      && point.x <= bounds.x + bounds.width
+      && point.y >= bounds.y
+      && point.y <= bounds.y + TOP_DOCK_HOT_ZONE_PX;
+  } catch {
+    return false;
+  }
+}
+
+function pollTopDockHover() {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+    topDockHoverActive = false;
+    return;
+  }
+  if (isCursorOverTopDockZone()) {
+    if (topDockHideTimer) {
+      clearTimeout(topDockHideTimer);
+      topDockHideTimer = null;
+    }
+    if (!topDockHoverActive) {
+      topDockHoverActive = true;
+      setTopDockVisible(mainWindow, true);
+    }
+    return;
+  }
+  if (topDockHoverActive && !topDockHideTimer) {
+    topDockHideTimer = setTimeout(() => {
+      topDockHideTimer = null;
+      topDockHoverActive = false;
+      setTopDockVisible(mainWindow, false);
+    }, 900);
+  }
+}
+
+function dispatchGlobalShortcut(letter) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  const key = JSON.stringify(letter);
+  mainWindow.webContents.executeJavaScript(
+    `(() => { const ev = new KeyboardEvent('keydown', { key: ${key}, code: 'Key${letter.toUpperCase()}', altKey: true, bubbles: true, cancelable: true }); window.dispatchEvent(ev); })();`,
+    true,
+  ).catch(() => {});
+}
+
+function registerGlobalShortcut(letter) {
+  const next = typeof letter === 'string' && /^[a-z]$/.test(letter) ? letter.toLowerCase() : null;
+  if (globalShortcutLetter === next) {
+    return;
+  }
+  if (globalShortcutLetter) {
+    try {
+      globalShortcut.unregister(`Alt+${globalShortcutLetter.toUpperCase()}`);
+    } catch {}
+  }
+  globalShortcutLetter = next;
+  if (!next) {
+    return;
+  }
+  try {
+    const ok = globalShortcut.register(`Alt+${next.toUpperCase()}`, () => dispatchGlobalShortcut(next));
+    if (!ok) {
+      console.warn('[Folia TopDock] 全局快捷键注册失败（可能被其它软件占用）:', `Alt+${next.toUpperCase()}`);
+    }
+  } catch (error) {
+    console.warn('[Folia TopDock] 全局快捷键注册异常', error);
+  }
+}
+
+async function syncGlobalShortcutFromRenderer(win) {
+  if (!win || win.isDestroyed()) {
+    return;
+  }
+  try {
+    const letter = await win.webContents.executeJavaScript(
+      `(localStorage.getItem('custom_shortcut_letter') || '').toLowerCase()`,
+      true,
+    );
+    registerGlobalShortcut(letter);
+  } catch {}
+}
+
+function installTopDock(win) {
+  if (!win || win.isDestroyed()) {
+    return;
+  }
+  const setup = async () => {
+    if (win.isDestroyed()) {
+      return;
+    }
+    try {
+      await win.webContents.insertCSS(TOP_DOCK_CSS, { cssOrigin: 'user' });
+    } catch {}
+    try {
+      await win.webContents.executeJavaScript(`document.documentElement.dataset.foliaTopDock = '0';`, true);
+    } catch {}
+    let letter = null;
+    try {
+      letter = await win.webContents.executeJavaScript(
+        `(localStorage.getItem('custom_shortcut_letter') || '').toLowerCase()`,
+        true,
+      );
+    } catch {}
+    if (!letter) {
+      // 设置里的“自定义快捷键”只选了命令、没填字母时不会生效；补默认 F 后重载一次，
+      // 让渲染层的设置 store 重新读取，之后 Alt+F 就能执行已选中的命令。
+      if (!win.__foliaTopDockReloaded) {
+        win.__foliaTopDockReloaded = true;
+        try {
+          await win.webContents.executeJavaScript(`localStorage.setItem('custom_shortcut_letter', 'f')`, true);
+          if (!win.isDestroyed()) {
+            win.webContents.reload();
+          }
+        } catch {}
+        return;
+      }
+    }
+    registerGlobalShortcut(letter);
+    // 页面（重新）加载后确保悬停轮询在跑：窗口隐藏/唤回或重载后曾出现过轮询停止的情况。
+    startTopDockPolling();
+  };
+  win.webContents.on('did-finish-load', setup);
+  // 窗口从托盘唤回时重建轮询并立刻按鼠标位置刷新一次显隐，避免隐藏期间轮询被系统节流后失效。
+  win.on('show', () => {
+    topDockHoverActive = false;
+    if (topDockPollTimer) {
+      clearInterval(topDockPollTimer);
+      topDockPollTimer = null;
+    }
+    startTopDockPolling();
+    setTopDockVisible(win, isCursorOverTopDockZone());
+  });
+  if (!win.webContents.isLoading()) {
+    void setup();
+  }
+}
+
+function startTopDockPolling() {
+  if (!topDockPollTimer) {
+    topDockPollTimer = setInterval(pollTopDockHover, TOP_DOCK_POLL_MS);
+  }
+  if (!globalShortcutSyncTimer) {
+    globalShortcutSyncTimer = setInterval(() => syncGlobalShortcutFromRenderer(mainWindow), 5000);
+  }
+}
+
+app.on('will-quit', () => {
+  if (topDockPollTimer) {
+    clearInterval(topDockPollTimer);
+    topDockPollTimer = null;
+  }
+  if (globalShortcutSyncTimer) {
+    clearInterval(globalShortcutSyncTimer);
+    globalShortcutSyncTimer = null;
+  }
+  if (topDockHideTimer) {
+    clearTimeout(topDockHideTimer);
+    topDockHideTimer = null;
+  }
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
+});
+// ===== [Folia 顶部停靠优化] 结束 =====
+
+function setMainWindowAlwaysOnTop(enabled) {
+  // [Folia 顶部停靠优化] 无论设置里怎么点，都保持“非置顶”：Folia 只在壁纸之上、普通窗口之下。
+  void enabled;
+  mainWindowAlwaysOnTop = false;
+  store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, false);
   applyMainWindowAlwaysOnTop();
   patchRemoteControlSnapshot({
-    mainWindowAlwaysOnTop,
+    mainWindowAlwaysOnTop: false,
   });
   refreshTrayMenu();
-  return mainWindowAlwaysOnTop;
+  return false;
 }
 
 function isDesktopLyricModeActive() {
@@ -2956,9 +3354,10 @@ async function enableDesktopLyricsLeavingWallpaperMode() {
   refreshTrayMenu();
 
   if (process.platform === 'linux') {
-    mainWindowAlwaysOnTop = true;
+    // [Folia 顶部停靠优化] 保持非置顶。
+    mainWindowAlwaysOnTop = false;
     mainWindowSkipTaskbarEnabled = true;
-    store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, true);
+    store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, false);
     store.set(HIDE_TASKBAR_ICON_SETTING_KEY, true);
     store.set(TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY, true);
     process.env.FOLIA_PENDING_DESKTOP_LYRIC = '1';
@@ -5074,7 +5473,8 @@ function createRemoteControlWindow() {
     resizable: false,
     minimizable: true,
     maximizable: false,
-    alwaysOnTop: remoteControlAlwaysOnTop,
+    // [Folia 顶部停靠优化] 遥控窗口同样不置顶。
+    alwaysOnTop: false,
     skipTaskbar: remoteControlSkipTaskbarEnabled,
     icon: APP_ICON_PATH,
     webPreferences: {
@@ -5082,7 +5482,8 @@ function createRemoteControlWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       webSecurity: true,
-      backgroundThrottling: false,
+      // [Folia 顶部停靠优化] 允许后台节流。
+      backgroundThrottling: true,
     },
   });
 
@@ -5244,7 +5645,8 @@ function createWindow(options = {}) {
       icon: APP_ICON_PATH,
       skipTaskbar: mainWindowSkipTaskbarEnabled,
       // Desktop windows already live below every normal window; alwaysOnTop is meaningless here.
-      alwaysOnTop: useWallpaperGeometry ? false : mainWindowAlwaysOnTop,
+      // [Folia 顶部停靠优化] 普通模式也强制非置顶：保持在壁纸之上、所有普通窗口之下。
+      alwaysOnTop: false,
       // A wallpaper window must not be user-resizable; the helper owns the geometry.
       // NOTE: the key must be omitted entirely in normal mode — passing `resizable: undefined`
       // makes Electron treat the option as false and create a non-resizable window.
@@ -5259,7 +5661,8 @@ function createWindow(options = {}) {
         nodeIntegration: false,
         contextIsolation: true,
         webSecurity: true, // Disable for local app
-        backgroundThrottling: false
+        // [Folia 顶部停靠优化] 允许后台节流：窗口不可见时暂停动画/降低内存占用。
+        backgroundThrottling: true
       }
     });
   } catch (error) {
@@ -5371,6 +5774,9 @@ function createWindow(options = {}) {
 
   mainWindow = win;
   ensureTray();
+  // [Folia 顶部停靠优化] 安装顶部停靠样式、自动隐藏轮询与全局快捷键。
+  installTopDock(win);
+  startTopDockPolling();
   setMainWindowSkipTaskbarEnabled(mainWindowSkipTaskbarEnabled);
   // Full initializer, not just applyMainWindowMouseIgnoreState(): when click-through is on at
   // startup (Wayland wallpaper mode) this also starts the unlock-hotspot monitor, so hover near
@@ -6187,7 +6593,8 @@ ipcMain.handle('save-settings', (event, key, value) => {
   }
 
   if (key === REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY) {
-    remoteControlAlwaysOnTop = Boolean(nextValue);
+    // [Folia 顶部停靠优化] 无论设置值如何，都保持非置顶。
+    remoteControlAlwaysOnTop = false;
     applyRemoteControlAlwaysOnTop(remoteControlWindow);
   }
 
@@ -6680,9 +7087,8 @@ ipcMain.handle('window-get-always-on-top', (event) => {
     return false;
   }
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindowAlwaysOnTop = mainWindow.isAlwaysOnTop();
-  }
+  // [Folia 顶部停靠优化] 始终报告非置顶，避免渲染层又把它打开。
+  mainWindowAlwaysOnTop = false;
 
   return mainWindowAlwaysOnTop;
 });
@@ -6923,9 +7329,8 @@ ipcMain.handle('remote-control-get-always-on-top', (event) => {
     return false;
   }
 
-  if (remoteControlWindow && !remoteControlWindow.isDestroyed()) {
-    remoteControlAlwaysOnTop = remoteControlWindow.isAlwaysOnTop();
-  }
+  // [Folia 顶部停靠优化] 始终报告非置顶。
+  remoteControlAlwaysOnTop = false;
 
   return remoteControlAlwaysOnTop;
 });
@@ -6939,12 +7344,14 @@ ipcMain.handle('remote-control-set-always-on-top', (event, nextAlwaysOnTop) => {
     return false;
   }
 
-  remoteControlAlwaysOnTop = Boolean(nextAlwaysOnTop);
-  store.set(REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY, remoteControlAlwaysOnTop);
+  // [Folia 顶部停靠优化] 忽略请求，始终非置顶。
+  void nextAlwaysOnTop;
+  remoteControlAlwaysOnTop = false;
+  store.set(REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY, false);
 
   applyRemoteControlAlwaysOnTop(remoteControlWindow);
 
-  return remoteControlAlwaysOnTop;
+  return false;
 });
 
 ipcMain.handle('remote-control-get-window-settings', (event) => {
